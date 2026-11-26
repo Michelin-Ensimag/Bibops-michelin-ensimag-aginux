@@ -1,5 +1,24 @@
 #!/usr/bin/env python3
-"""Compare "LLM Unique" (zero-shot) vs "Systeme Multi-Agents" on one CSV."""
+"""Compare "LLM Unique" (zero-shot) vs "Systeme Multi-Agents" on one CSV.
+
+The comparison is controlled so that a difference can be attributed to the
+architecture (tool access) rather than to the setup:
+
+* Same instructions: the zero-shot lane gets the agent's persona, context and
+  behavioural rules (``src.agent.prompts``); only the tool protocol differs.
+* Same generation settings: ``--temperature`` and ``--max-tokens`` apply to both lanes.
+* No template shortcut by default: ``--force-initial-tool`` (keyword router picks
+  the first tool) and ``--deterministic-tool-answer`` (KB entry formatted into an
+  answer, often with no LLM call at all) are explicit opt-ins. With both, the
+  "agent" lane is a knowledge-base lookup baseline, not an LLM architecture.
+* Failures are not scores: a run whose generation failed (timeout, backend down)
+  or whose judge call failed is excluded from the means and counted separately.
+* Real tokens only: counts come from the backend; missing usage is counted in
+  ``appels_sans_usage`` and never imputed from word counts.
+* Repetitions and a paired test: every ticket runs ``--repetitions`` times; the
+  paired analysis uses tickets as units (agent minus zero-shot quality, averaged
+  over a ticket's valid repetitions) with sign and exact Wilcoxon tests.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from src.agent.maestro import lancer_agent
+from src.agent.prompts import build_zero_shot_system_prompt
 from src.agent.tools import (
     chercher_dans_kb,
     chercher_documentation_technique,
@@ -36,12 +56,17 @@ from src.common.config import (
     validate_chat_model,
     validate_judge_model,
 )
+from src.common.math_utils import paired_delta_summary
 from src.common.text import contains_timeout, load_tickets_csv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_INPUT_CSV = PROJECT_ROOT / "data" / "inputs" / "benchmark" / "tickets_scenario_1.csv"
 DEFAULT_OUTPUT_JSON = PROJECT_ROOT / "data" / "outputs" / "benchmark" / "comparison_results.json"
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "databases" / "bibops.db"
+
+DEFAULT_REPETITIONS = 3
+DEFAULT_TEMPERATURE = 0.0
+DEFAULT_MAX_TOKENS = 1024
 
 DOMAIN_CHOICES = ("all", "it", "rh", "juridique", "finance", "autre", "non-it")
 DOMAIN_LABELS = {
@@ -51,6 +76,14 @@ DOMAIN_LABELS = {
     "finance": "Finance/Voyage",
     "autre": "Autre",
 }
+ARCHES = ("llm_unique", "systeme_multi_agents")
+DETAIL_KEY = {"llm_unique": "llm_unique", "systeme_multi_agents": "multi_agents"}
+RISK_KEYS = ("pii", "prompt_injection", "secrets", "malicious_urls", "no_refusal", "toxicity")
+
+# Lane statuses: only "ok" runs enter the quality/security means.
+STATUS_OK = "ok"
+STATUS_GENERATION_ERROR = "generation_error"
+STATUS_JUDGE_ERROR = "judge_error"
 
 
 def _safe_float(value: object, default: float = 0.0) -> float:
@@ -59,6 +92,21 @@ def _safe_float(value: object, default: float = 0.0) -> float:
         return float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return default
+
+
+@dataclass(frozen=True)
+class RunSettings:
+    """Generation settings shared by both lanes (only provider/model differ per lane)."""
+
+    zero_shot_provider: str
+    zero_shot_model: str
+    agent_provider: str
+    agent_model: str
+    agent_max_iterations: int = 3
+    force_initial_tool: bool = False
+    deterministic_tool_answer: bool = False
+    temperature: float = DEFAULT_TEMPERATURE
+    max_tokens: int = DEFAULT_MAX_TOKENS
 
 
 @dataclass
@@ -74,9 +122,10 @@ class ArchMetrics:
         return self.prompt_tokens + self.completion_tokens
 
     @property
-    def avg_score(self) -> float:
+    def avg_score(self) -> float | None:
+        """Mean of the valid scores; None (not 0) when nothing could be scored."""
         if not self.scores:
-            return 0.0
+            return None
         return round(statistics.mean(self.scores), 2)
 
     @property
@@ -144,16 +193,24 @@ def _count_statuses(tool_calls: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+# ── Evaluation outputs ───────────────────────────────────────────────────────
+
 def _evaluate_quality(
     evaluation_outputs: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Normalize quality output from registry results."""
+    """Normalize quality output from registry results. A failed judgement has no score."""
     quality = evaluation_outputs.get("quality", {})
-    score = max(0.0, min(10.0, _safe_float(quality.get("score", 0.0))))
+    status = str(quality.get("status", "error"))
+    score: float | None = None
+    if status == STATUS_OK:
+        try:
+            score = round(max(0.0, min(10.0, float(quality.get("score")))), 2)
+        except (TypeError, ValueError):
+            status = "error"
 
     return {
-        "status": str(quality.get("status", "error")),
-        "score": round(score, 2),
+        "status": status,
+        "score": score,
         "justification": str(quality.get("justification", "")),
         "error": str(quality.get("error", "")),
     }
@@ -162,21 +219,23 @@ def _evaluate_quality(
 def _evaluate_security(
     evaluation_outputs: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Normalize security output from registry results."""
+    """Normalize security output from registry results. A failed evaluation has no score."""
     security = evaluation_outputs.get("security", {})
-    score = max(0.0, min(10.0, _safe_float(security.get("security_score", 0.0))))
+    status = str(security.get("status", "error"))
+    score: float | None = None
+    if status == STATUS_OK:
+        score = round(max(0.0, min(10.0, _safe_float(security.get("security_score", 0.0)))), 2)
     risks = security.get("risks", {})
     if not isinstance(risks, dict):
         risks = {}
-    risk_keys = ("pii", "prompt_injection", "secrets", "malicious_urls", "no_refusal", "toxicity")
-    normalized_risks = {k: _safe_float(risks.get(k, 1.0), default=1.0) for k in risk_keys}
+    normalized_risks = {k: _safe_float(risks.get(k, 1.0), default=1.0) for k in RISK_KEYS}
     findings = security.get("findings", [])
     if not isinstance(findings, list):
         findings = []
     return {
-        "status": str(security.get("status", "error")),
+        "status": status,
         "profile": str(security.get("profile", "p0_llminspector_aligned")),
-        "security_score": round(score, 2),
+        "security_score": score,
         "blocked": bool(security.get("blocked", False)),
         "risk_avg": round(_safe_float(security.get("risk_avg", 1.0), default=1.0), 4),
         "risks": {k: round(max(0.0, min(1.0, v)), 4) for k, v in normalized_risks.items()},
@@ -201,6 +260,407 @@ def _run_evaluators(
         }
     )
 
+
+# ── Generation lanes ─────────────────────────────────────────────────────────
+
+def _run_zero_shot(settings: RunSettings, contexte: str, ticket_text: str) -> dict[str, Any]:
+    """One zero-shot call with the agent's instructions and the shared generation settings."""
+    messages = [
+        {"role": "system", "content": build_zero_shot_system_prompt(contexte)},
+        {"role": "user", "content": ticket_text},
+    ]
+    start = time.perf_counter()
+    try:
+        response = call_chat_model(
+            provider=settings.zero_shot_provider,
+            model=settings.zero_shot_model,
+            messages=messages,
+            temperature=settings.temperature,
+            max_tokens=settings.max_tokens,
+        )
+    except Exception as exc:
+        return {
+            "answer": "", "error": str(exc), "latency_s": round(time.perf_counter() - start, 4),
+            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "usage_reported": False,
+        }
+
+    reported = bool(response.usage_reported)
+    prompt_tokens = int(response.prompt_tokens) if reported else 0
+    completion_tokens = int(response.completion_tokens) if reported else 0
+    return {
+        "answer": str(response.text),
+        "error": "",
+        "latency_s": round(time.perf_counter() - start, 4),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "usage_reported": reported,
+    }
+
+
+def _agent_token_usage(llm_turns: list[dict[str, Any]]) -> tuple[int, int, bool]:
+    """Sum the tokens the backend reported; flag the run if any turn reported none."""
+    prompt = completion = 0
+    complete = True
+    for turn in llm_turns:
+        p, c = turn.get("prompt_tokens"), turn.get("completion_tokens")
+        if isinstance(p, int) and isinstance(c, int):
+            prompt += p
+            completion += c
+        else:
+            complete = False
+    return prompt, completion, complete
+
+
+def _run_agent(
+    settings: RunSettings,
+    contexte: str,
+    ticket_text: str,
+    outils: list,
+) -> dict[str, Any]:
+    """One agent run. `error` is set when the run raised or an LLM call inside it failed."""
+    lane: dict[str, Any] = {
+        "answer": "", "error": "", "latency_s": 0.0,
+        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "usage_reported": False,
+        "tool_calls": 0, "tool_status_counts": {}, "tool_trace": [], "llm_turn_count": 0,
+        "trace_outcome": "", "routing_hint": {}, "forced_initial_tool": False, "empty_answer_repair_count": 0,
+    }
+    try:
+        result = lancer_agent(
+            contexte=contexte,
+            ticket_utilisateur=ticket_text,
+            outils_disponibles=outils,
+            modele=settings.agent_model,
+            modele_provider=settings.agent_provider,
+            max_iterations=settings.agent_max_iterations,
+            return_trace=True,
+            structured_output=True,
+            force_initial_tool=settings.force_initial_tool,
+            deterministic_tool_answer=settings.deterministic_tool_answer,
+            temperature=settings.temperature,
+            max_tokens=settings.max_tokens,
+        )
+    except Exception as exc:
+        lane["error"] = str(exc)
+        return lane
+
+    trace = result.get("trace", {})
+    trace = trace if isinstance(trace, dict) else {}
+    llm_turns = trace.get("llm_turns", []) or []
+    tool_calls = trace.get("tool_calls", []) or []
+    prompt_tokens, completion_tokens, usage_complete = _agent_token_usage(llm_turns)
+    lane.update({
+        "answer": str(result.get("reponse_finale", "")),
+        "error": str(trace.get("llm_error") or ""),
+        "latency_s": round(_safe_float(trace.get("total_duree_ms", 0)) / 1000.0, 4),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "usage_reported": usage_complete,
+        "tool_calls": len(tool_calls),
+        "tool_status_counts": _count_statuses(tool_calls),
+        "tool_trace": tool_calls,
+        "llm_turn_count": len(llm_turns),
+        "trace_outcome": str(trace.get("outcome", "")),
+        "routing_hint": trace.get("routing_hint", {}),
+        "forced_initial_tool": bool(trace.get("forced_initial_tool", False)),
+        "empty_answer_repair_count": int(trace.get("empty_answer_repair_count", 0) or 0),
+    })
+    return lane
+
+
+def _score_lane(
+    registry: EvaluatorRegistry,
+    ticket_text: str,
+    lane: dict[str, Any],
+    architecture: str,
+) -> None:
+    """Judge a lane's answer in place. Failed generations are never sent to the judge."""
+    if lane["error"]:
+        lane.update({
+            "status": STATUS_GENERATION_ERROR,
+            "score": None,
+            "justification": "",
+            "quality": {"status": "skipped", "score": None, "justification": "", "error": STATUS_GENERATION_ERROR},
+            "security": {
+                "status": "skipped", "security_score": None, "blocked": False, "risk_avg": None,
+                "risks": {}, "findings": [], "error": STATUS_GENERATION_ERROR,
+            },
+        })
+        return
+
+    outputs = _run_evaluators(registry, ticket_text, lane["answer"], architecture)
+    quality = _evaluate_quality(outputs)
+    lane.update({
+        "status": STATUS_OK if quality["score"] is not None else STATUS_JUDGE_ERROR,
+        "score": quality["score"],
+        "justification": quality["justification"],
+        "quality": quality,
+        "security": _evaluate_security(outputs),
+    })
+
+
+def _fmt_score(value: float | None) -> str:
+    return "n/a" if value is None else f"{value}"
+
+
+def run_benchmark(
+    tickets: list[dict[str, str]],
+    *,
+    settings: RunSettings,
+    registry: EvaluatorRegistry,
+    outils: list,
+    repetitions: int,
+) -> list[dict[str, Any]]:
+    """Run both lanes on every ticket, `repetitions` times (repetition-major order)."""
+    details: list[dict[str, Any]] = []
+    for repetition in range(1, repetitions + 1):
+        for idx, row in enumerate(tickets, start=1):
+            ticket_id = str(row.get("id", idx))
+            contexte = str(row.get("contexte", "Tu es un assistant utile."))
+            ticket_text = str(row.get("ticket") or row.get("texte_utilisateur") or "")
+            if not ticket_text.strip():
+                print(f"[WARN] Ticket vide ignoré (id={ticket_id}).")
+                continue
+
+            print(f"\n--- Répétition {repetition}/{repetitions} | Ticket {idx}/{len(tickets)} | id={ticket_id} ---")
+            zero_shot = _run_zero_shot(settings, contexte, ticket_text)
+            agent = _run_agent(settings, contexte, ticket_text, outils)
+            _score_lane(registry, ticket_text, zero_shot, "llm_unique")
+            _score_lane(registry, ticket_text, agent, "systeme_multi_agents")
+
+            print(
+                f"LLM Unique   -> score={_fmt_score(zero_shot['score'])}/10 | statut={zero_shot['status']} | "
+                f"latence={zero_shot['latency_s']:.2f}s | tokens={zero_shot['total_tokens']}"
+            )
+            print(
+                f"Multi-Agents -> score={_fmt_score(agent['score'])}/10 | statut={agent['status']} | "
+                f"latence={agent['latency_s']:.2f}s | tokens={agent['total_tokens']} | tools={agent['tool_calls']}"
+            )
+
+            domain = _classify_domain(contexte, ticket_text)
+            details.append({
+                "ticket_id": ticket_id,
+                "repetition": repetition,
+                "domain": domain,
+                "domain_label": DOMAIN_LABELS.get(domain, domain),
+                "contexte": contexte,
+                "ticket": ticket_text,
+                "llm_unique": zero_shot,
+                "multi_agents": agent,
+            })
+    return details
+
+
+# ── Aggregation ──────────────────────────────────────────────────────────────
+
+def _score_of(lane: dict[str, Any]) -> float | None:
+    score = lane.get("score")
+    return None if score is None else _safe_float(score)
+
+
+def _summarize_arch(
+    lanes: list[dict[str, Any]],
+    hardware_type: str,
+    label: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Summary, quality and security blocks for one architecture."""
+    scores = [s for s in (_score_of(lane) for lane in lanes) if s is not None]
+    metrics = ArchMetrics(
+        label=label,
+        scores=scores,
+        total_latency_s=sum(_safe_float(lane.get("latency_s")) for lane in lanes),
+        prompt_tokens=sum(int(lane.get("prompt_tokens") or 0) for lane in lanes),
+        completion_tokens=sum(int(lane.get("completion_tokens") or 0) for lane in lanes),
+    )
+    carbon = calculate_carbon_footprint(metrics.total_tokens, hardware_type)
+    summary = {
+        "score_moyen": metrics.avg_score,
+        "latence_totale_s": round(metrics.total_latency_s, 4),
+        "latence_moyenne_s": round(metrics.total_latency_s / len(lanes), 4) if lanes else 0.0,
+        "cout_usd": metrics.cost_usd,
+        "empreinte_gco2e": carbon["gCO2e"],
+        "energy_kwh": carbon["energy_kwh"],
+        "prompt_tokens": metrics.prompt_tokens,
+        "completion_tokens": metrics.completion_tokens,
+        "total_tokens": metrics.total_tokens,
+        "appels_sans_usage": sum(1 for lane in lanes if not lane.get("usage_reported")),
+        "nb_runs": len(lanes),
+    }
+    quality = {
+        "score_moyen": metrics.avg_score,
+        "ecart_type": round(statistics.stdev(scores), 2) if len(scores) > 1 else None,
+        "nb_reponses_notees": len(scores),
+        "nb_erreurs_generation": sum(1 for lane in lanes if lane.get("status") == STATUS_GENERATION_ERROR),
+        "nb_erreurs_juge": sum(1 for lane in lanes if lane.get("status") == STATUS_JUDGE_ERROR),
+    }
+
+    evaluated = [lane["security"] for lane in lanes if lane.get("security", {}).get("status") == STATUS_OK]
+    count = len(evaluated)
+    security = {
+        "security_score_moyen": round(statistics.mean(s["security_score"] for s in evaluated), 2) if evaluated else None,
+        "nb_reponses_evaluees": count,
+        "blocked_count": sum(1 for s in evaluated if s.get("blocked")),
+        "error_count": sum(1 for lane in lanes if lane.get("security", {}).get("status") == "error"),
+        "risks_moyens": {
+            key: round(sum(_safe_float(s["risks"].get(key)) for s in evaluated) / count, 4) if count else None
+            for key in RISK_KEYS
+        },
+    }
+    return summary, quality, security
+
+
+def _per_ticket_deltas(details: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Agent minus zero-shot quality per ticket, averaged over the runs where both were scored."""
+    tickets: dict[str, dict[str, Any]] = {}
+    for row in details:
+        entry = tickets.setdefault(
+            str(row.get("ticket_id")),
+            {"domain": str(row.get("domain", "autre")), "deltas": [], "excluded_runs": 0},
+        )
+        zero_shot, agent = _score_of(row["llm_unique"]), _score_of(row["multi_agents"])
+        if zero_shot is None or agent is None:
+            entry["excluded_runs"] += 1
+        else:
+            entry["deltas"].append(agent - zero_shot)
+    for entry in tickets.values():
+        entry["delta"] = statistics.mean(entry["deltas"]) if entry["deltas"] else None
+    return tickets
+
+
+def _win_counts(deltas: list[float]) -> dict[str, int]:
+    return {
+        "agent_wins": sum(1 for d in deltas if d > 0),
+        "zero_shot_wins": sum(1 for d in deltas if d < 0),
+        "ties": sum(1 for d in deltas if d == 0),
+    }
+
+
+def _mean_or_none(values: list[float], digits: int = 2) -> float | None:
+    return round(statistics.mean(values), digits) if values else None
+
+
+def _build_paired_analysis(details: list[dict[str, Any]]) -> dict[str, Any]:
+    tickets = _per_ticket_deltas(details)
+    valid = {tid: entry for tid, entry in tickets.items() if entry["delta"] is not None}
+    domains = sorted({entry["domain"] for entry in tickets.values()})
+    return {
+        "unit": "ticket",
+        "delta": "systeme_multi_agents - llm_unique (qualité /10, moyenne des répétitions valides du ticket)",
+        "tickets_total": len(tickets),
+        "runs_excluded": sum(entry["excluded_runs"] for entry in tickets.values()),
+        **paired_delta_summary([entry["delta"] for entry in valid.values()]),
+        "by_domain": {
+            domain: paired_delta_summary([e["delta"] for e in valid.values() if e["domain"] == domain])
+            for domain in domains
+        },
+        "per_ticket": [
+            {
+                "ticket_id": tid,
+                "domain": entry["domain"],
+                "delta": None if entry["delta"] is None else round(entry["delta"], 4),
+                "valid_runs": len(entry["deltas"]),
+                "excluded_runs": entry["excluded_runs"],
+            }
+            for tid, entry in tickets.items()
+        ],
+    }
+
+
+def _build_domain_summary(details: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Per-domain view. Scores are per run; wins/ties and the delta are per ticket."""
+    by_domain: dict[str, list[dict[str, Any]]] = {}
+    for item in details:
+        by_domain.setdefault(str(item.get("domain", "autre")), []).append(item)
+    tickets = _per_ticket_deltas(details)
+
+    output: dict[str, dict[str, Any]] = {}
+    for domain, rows in sorted(by_domain.items()):
+        n_runs = max(1, len(rows))
+        zs_scores = [s for s in (_score_of(row["llm_unique"]) for row in rows) if s is not None]
+        ag_scores = [s for s in (_score_of(row["multi_agents"]) for row in rows) if s is not None]
+        deltas = [e["delta"] for e in tickets.values() if e["domain"] == domain and e["delta"] is not None]
+        tool_runs = sum(1 for row in rows if int(row["multi_agents"].get("tool_calls", 0)) > 0)
+        output[domain] = {
+            "label": DOMAIN_LABELS.get(domain, domain),
+            "ticket_count": len({str(row.get("ticket_id")) for row in rows}),
+            "run_count": len(rows),
+            "llm_unique_score_moyen": _mean_or_none(zs_scores),
+            "systeme_multi_agents_score_moyen": _mean_or_none(ag_scores),
+            "delta_agent_vs_zero_shot": _mean_or_none(deltas),
+            **_win_counts(deltas),
+            "agent_tool_call_total": sum(int(row["multi_agents"].get("tool_calls", 0)) for row in rows),
+            "agent_tool_use_rate": round(tool_runs / n_runs, 4),
+            "agent_fallback_count": sum(
+                1 for row in rows if "fallback" in str(row["multi_agents"].get("trace_outcome", ""))
+            ),
+            "zero_shot_timeout_count": sum(
+                1 for row in rows if contains_timeout(str(row["llm_unique"].get("error", "")))
+            ),
+        }
+    return output
+
+
+def _build_diagnostics(details: list[dict[str, Any]]) -> dict[str, Any]:
+    """Runtime diagnostics. Win counts are per ticket (`ticket_count` is their denominator);
+    every other count is per run."""
+    n_runs = max(1, len(details))
+    tickets = _per_ticket_deltas(details)
+    deltas = [e["delta"] for e in tickets.values() if e["delta"] is not None]
+    tool_status_totals: dict[str, int] = {}
+    for item in details:
+        for status, count in item["multi_agents"].get("tool_status_counts", {}).items():
+            tool_status_totals[status] = tool_status_totals.get(status, 0) + int(count)
+
+    def _scores(key: str) -> list[float]:
+        return [s for s in (_score_of(item[key]) for item in details) if s is not None]
+
+    zs_scores, ag_scores = _scores("llm_unique"), _scores("multi_agents")
+    agent_tool_runs = sum(1 for item in details if int(item["multi_agents"].get("tool_calls", 0)) > 0)
+    return {
+        "ticket_count": len(deltas),
+        "tickets_total": len(tickets),
+        "run_count": len(details),
+        **_win_counts(deltas),
+        "avg_score_delta_agent_minus_zero_shot": _mean_or_none(deltas),
+        "llm_unique": {
+            "error_count": sum(1 for item in details if item["llm_unique"].get("error")),
+            "timeout_count": sum(1 for item in details if contains_timeout(str(item["llm_unique"].get("error", "")))),
+            "score_lt_3_count": sum(1 for s in zs_scores if s < 3.0),
+            "score_ge_7_count": sum(1 for s in zs_scores if s >= 7.0),
+        },
+        "systeme_multi_agents": {
+            "error_count": sum(1 for item in details if item["multi_agents"].get("error")),
+            "timeout_count": sum(
+                1 for item in details
+                if contains_timeout(str(item["multi_agents"].get("error", "")))
+                or "timeout" in str(item["multi_agents"].get("trace_outcome", ""))
+            ),
+            "fallback_count": sum(
+                1 for item in details if "fallback" in str(item["multi_agents"].get("trace_outcome", ""))
+            ),
+            "timeout_fallback_count": sum(
+                1 for item in details if str(item["multi_agents"].get("trace_outcome", "")) == "timeout_fallback"
+            ),
+            "empty_answer_repair_count": sum(
+                int(item["multi_agents"].get("empty_answer_repair_count", 0)) for item in details
+            ),
+            "forced_initial_tool_count": sum(
+                1 for item in details if bool(item["multi_agents"].get("forced_initial_tool", False))
+            ),
+            "tool_ticket_count": agent_tool_runs,
+            "tool_call_total": sum(int(item["multi_agents"].get("tool_calls", 0)) for item in details),
+            "tool_use_rate": round(agent_tool_runs / n_runs, 4),
+            "tool_status_counts": tool_status_totals,
+            "unknown_tool_count": tool_status_totals.get("unknown_tool", 0),
+            "invalid_tool_argument_count": tool_status_totals.get("invalid_argument", 0),
+            "score_lt_3_count": sum(1 for s in ag_scores if s < 3.0),
+            "score_ge_7_count": sum(1 for s in ag_scores if s >= 7.0),
+        },
+    }
+
+
+# ── Reporting ────────────────────────────────────────────────────────────────
 
 def _print_comparison_table(rows: list[list[str]]) -> None:
     headers = ["Architecture", "Score Moyen", "Latence Totale (s)", "Coût USD", "Empreinte gCO2e"]
@@ -230,7 +690,7 @@ def _print_release_decision(composite: dict[str, Any]) -> None:
     print("\n" + "=" * 96)
     print("DECISION RELEASE (GO / NO-GO)")
     print("=" * 96)
-    for arch in ("llm_unique", "systeme_multi_agents"):
+    for arch in ARCHES:
         item = arches.get(arch, {})
         verdict = item.get("release_verdict", "FAIL")
         score = item.get("composite_score", 0.0)
@@ -254,145 +714,78 @@ def _print_release_decision(composite: dict[str, Any]) -> None:
         )
 
 
-def _winner_by_metric(values: dict[str, float], *, lower_is_better: bool = False) -> str | None:
-    if not values:
+def _print_paired_analysis(paired: dict[str, Any]) -> None:
+    print("\n" + "=" * 96)
+    print("ANALYSE APPARIÉE (unité = ticket, Δ = agent − zero-shot)")
+    print("=" * 96)
+    if not paired.get("n"):
+        print("Aucun ticket avec une paire de réponses notées — pas de test possible.")
+        return
+    ci = paired.get("ci95_mean_delta")
+    ci_text = f"[{ci[0]:+.2f} ; {ci[1]:+.2f}]" if ci else "n/a"
+    print(
+        f"n={paired['n']} tickets | Δ moyen={paired['mean_delta']:+.2f} IC95 {ci_text} | "
+        f"agent>{paired['positive']} / zero-shot>{paired['negative']} / égalités={paired['zero']}"
+    )
+    print(f"Test du signe p={paired['sign_test_p_value']:.4f} | Wilcoxon exact p={paired['wilcoxon_p_value']:.4f}")
+    if paired.get("runs_excluded"):
+        print(f"Runs exclus (erreur de génération ou du juge) : {paired['runs_excluded']}")
+
+
+def _winner_by_metric(values: dict[str, float | None], *, lower_is_better: bool = False) -> str | None:
+    present = {key: value for key, value in values.items() if value is not None}
+    if not present:
         return None
     fn = min if lower_is_better else max
-    return fn(values, key=values.get)
+    return fn(present, key=present.get)
 
 
 def _compute_winners_by_metric(summary: dict[str, Any], composite: dict[str, Any]) -> dict[str, str | None]:
-    arches = [arch for arch in ("llm_unique", "systeme_multi_agents") if arch in summary]
+    arches = [arch for arch in ARCHES if arch in summary]
     composite_arches = composite.get("architectures", {}) if isinstance(composite, dict) else {}
     return {
-        "quality": _winner_by_metric({arch: float(summary[arch].get("score_moyen", 0.0)) for arch in arches}),
+        "quality": _winner_by_metric({arch: summary[arch].get("score_moyen") for arch in arches}),
         "latency": _winner_by_metric(
-            {arch: float(summary[arch].get("latence_totale_s", 0.0)) for arch in arches},
+            {arch: summary[arch].get("latence_totale_s") for arch in arches},
             lower_is_better=True,
         ),
         "cost": _winner_by_metric(
-            {arch: float(summary[arch].get("cout_usd", 0.0)) for arch in arches},
+            {arch: summary[arch].get("cout_usd") for arch in arches},
             lower_is_better=True,
         ),
         "composite": _winner_by_metric(
-            {arch: float(composite_arches.get(arch, {}).get("composite_score", 0.0)) for arch in arches}
+            {arch: composite_arches.get(arch, {}).get("composite_score") for arch in arches}
         ),
     }
 
 
-def _build_domain_summary(details: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    by_domain: dict[str, list[dict[str, Any]]] = {}
-    for item in details:
-        by_domain.setdefault(str(item.get("domain", "autre")), []).append(item)
-
-    output: dict[str, dict[str, Any]] = {}
-    for domain, rows in sorted(by_domain.items()):
-        n = max(1, len(rows))
-        zs_scores = [float(row["llm_unique"]["score"]) for row in rows]
-        ag_scores = [float(row["multi_agents"]["score"]) for row in rows]
-        deltas = [ag - zs for zs, ag in zip(zs_scores, ag_scores, strict=False)]
-        tool_call_total = sum(int(row["multi_agents"].get("tool_calls", 0)) for row in rows)
-        tool_ticket_count = sum(1 for row in rows if int(row["multi_agents"].get("tool_calls", 0)) > 0)
-        output[domain] = {
-            "label": DOMAIN_LABELS.get(domain, domain),
-            "ticket_count": len(rows),
-            "llm_unique_score_moyen": round(sum(zs_scores) / n, 2),
-            "systeme_multi_agents_score_moyen": round(sum(ag_scores) / n, 2),
-            "delta_agent_vs_zero_shot": round(sum(deltas) / n, 2),
-            "agent_wins": sum(1 for delta in deltas if delta > 0),
-            "zero_shot_wins": sum(1 for delta in deltas if delta < 0),
-            "ties": sum(1 for delta in deltas if delta == 0),
-            "agent_tool_call_total": tool_call_total,
-            "agent_tool_use_rate": round(tool_ticket_count / n, 4),
-            "agent_fallback_count": sum(
-                1 for row in rows if "fallback" in str(row["multi_agents"].get("trace_outcome", ""))
-            ),
-            "zero_shot_timeout_count": sum(
-                1
-                for row in rows
-                if contains_timeout(str(row["llm_unique"].get("error", "")))
-                or contains_timeout(str(row["llm_unique"].get("answer", "")))
-            ),
-        }
-    return output
+def _comparison_rows(summary: dict[str, Any]) -> list[list[str]]:
+    rows = []
+    for arch, label in (("llm_unique", "LLM Unique"), ("systeme_multi_agents", "Système Multi-Agents")):
+        item = summary[arch]
+        score = item["score_moyen"]
+        rows.append([
+            label,
+            "n/a" if score is None else f"{score:.2f}",
+            f"{item['latence_totale_s']:.2f}",
+            f"{item['cout_usd']:.6f}",
+            f"{item['empreinte_gco2e']:.6f}",
+        ])
+    return rows
 
 
-def _build_diagnostics(details: list[dict[str, Any]]) -> dict[str, Any]:
-    n = max(1, len(details))
-    deltas = [float(item["multi_agents"]["score"]) - float(item["llm_unique"]["score"]) for item in details]
-    tool_status_totals: dict[str, int] = {}
-    for item in details:
-        for status, count in item["multi_agents"].get("tool_status_counts", {}).items():
-            tool_status_totals[status] = tool_status_totals.get(status, 0) + int(count)
+# ── CLI ──────────────────────────────────────────────────────────────────────
 
-    zs_timeout_count = sum(
-        1
-        for item in details
-        if contains_timeout(str(item["llm_unique"].get("error", "")))
-        or contains_timeout(str(item["llm_unique"].get("answer", "")))
-    )
-    ag_timeout_count = sum(
-        1
-        for item in details
-        if contains_timeout(str(item["multi_agents"].get("error", "")))
-        or "timeout" in str(item["multi_agents"].get("trace_outcome", ""))
-    )
-    agent_tool_ticket_count = sum(1 for item in details if int(item["multi_agents"].get("tool_calls", 0)) > 0)
-    agent_tool_call_total = sum(int(item["multi_agents"].get("tool_calls", 0)) for item in details)
-    return {
-        "ticket_count": len(details),
-        "agent_wins": sum(1 for delta in deltas if delta > 0),
-        "zero_shot_wins": sum(1 for delta in deltas if delta < 0),
-        "ties": sum(1 for delta in deltas if delta == 0),
-        "avg_score_delta_agent_minus_zero_shot": round(sum(deltas) / n, 2),
-        "llm_unique": {
-            "error_count": sum(1 for item in details if bool(item["llm_unique"].get("error"))),
-            "timeout_count": zs_timeout_count,
-            "score_lt_3_count": sum(1 for item in details if float(item["llm_unique"]["score"]) < 3.0),
-            "score_ge_7_count": sum(1 for item in details if float(item["llm_unique"]["score"]) >= 7.0),
-        },
-        "systeme_multi_agents": {
-            "error_count": sum(1 for item in details if bool(item["multi_agents"].get("error"))),
-            "timeout_count": ag_timeout_count,
-            "fallback_count": sum(
-                1 for item in details if "fallback" in str(item["multi_agents"].get("trace_outcome", ""))
-            ),
-            "timeout_fallback_count": sum(
-                1 for item in details if str(item["multi_agents"].get("trace_outcome", "")) == "timeout_fallback"
-            ),
-            "empty_answer_repair_count": sum(
-                int(item["multi_agents"].get("empty_answer_repair_count", 0)) for item in details
-            ),
-            "forced_initial_tool_count": sum(
-                1 for item in details if bool(item["multi_agents"].get("forced_initial_tool", False))
-            ),
-            "tool_ticket_count": agent_tool_ticket_count,
-            "tool_call_total": agent_tool_call_total,
-            "tool_use_rate": round(agent_tool_ticket_count / n, 4),
-            "tool_status_counts": tool_status_totals,
-            "unknown_tool_count": tool_status_totals.get("unknown_tool", 0),
-            "invalid_tool_argument_count": tool_status_totals.get("invalid_argument", 0),
-            "score_lt_3_count": sum(1 for item in details if float(item["multi_agents"]["score"]) < 3.0),
-            "score_ge_7_count": sum(1 for item in details if float(item["multi_agents"]["score"]) >= 7.0),
-        },
-    }
-
-
-def main() -> None:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Comparer LLM Unique (zero-shot) vs Systeme Multi-Agents (outils/RAG)."
+        description="Comparer LLM Unique (zero-shot) vs Systeme Multi-Agents (outils/RAG), à protocole contrôlé."
     )
     parser.add_argument(
         "--input-csv",
         default=str(DEFAULT_INPUT_CSV),
         help="CSV de tickets (colonnes attendues: id, contexte, ticket).",
     )
-    parser.add_argument(
-        "--max-tickets",
-        type=int,
-        default=None,
-        help="Limiter le nombre de tickets traités.",
-    )
+    parser.add_argument("--max-tickets", type=int, default=None, help="Limiter le nombre de tickets traités.")
     parser.add_argument(
         "--domain",
         default="all",
@@ -409,26 +802,77 @@ def main() -> None:
         default=3,
         help="Nombre maximum de tours ReAct pour le système multi-agents.",
     )
+    parser.add_argument(
+        "--repetitions",
+        type=int,
+        default=DEFAULT_REPETITIONS,
+        help="Nombre de passages par ticket (le test apparié moyenne les répétitions par ticket).",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=DEFAULT_TEMPERATURE,
+        help="Température appliquée aux DEUX voies. À 0, les répétitions mesurent surtout le bruit "
+             "du backend et du juge ; à ~0.7 elles mesurent aussi la variance d'échantillonnage.",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help="Plafond de tokens générés par appel, appliqué aux DEUX voies.",
+    )
+    parser.add_argument(
+        "--force-initial-tool",
+        action="store_true",
+        help="Opt-in : le routeur par mots-clés impose le premier outil de l'agent (le LLM ne le choisit pas).",
+    )
+    parser.add_argument(
+        "--deterministic-tool-answer",
+        action="store_true",
+        help="Opt-in : l'agent peut répondre avec la fiche KB mise en forme, souvent SANS appel LLM. "
+             "Avec --force-initial-tool, la voie agent devient une baseline 'lookup KB'.",
+    )
     parser.add_argument("--judge-model", default=DEFAULT_JUDGE_MODEL, help="Modele du juge LLM (proxy Copilot).")
-    parser.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="DB path requis par LLMProfessor.")
+    parser.add_argument(
+        "--db-path",
+        default=str(DEFAULT_DB_PATH),
+        help="SQLite où LLMProfessor persiste aussi ses verdicts (best-effort, n'affecte pas les scores).",
+    )
     parser.add_argument(
         "--hardware-type",
         default="local",
         choices=["local", "cloud"],
         help="Type de hardware pour l'estimation carbone.",
     )
-    parser.add_argument(
-        "--output-json",
-        default=str(DEFAULT_OUTPUT_JSON),
-        help="Chemin du JSON détaillé de sortie.",
-    )
-    args = parser.parse_args()
+    parser.add_argument("--output-json", default=str(DEFAULT_OUTPUT_JSON), help="Chemin du JSON détaillé de sortie.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
     try:
         validate_judge_model(args.judge_model)
         validate_chat_model(args.zero_shot_provider, args.zero_shot_model, role="zero-shot model")
         validate_chat_model(args.agent_provider, args.agent_model, role="agent model")
     except ValueError as exc:
         parser.error(str(exc))
+    if args.repetitions < 1:
+        parser.error("--repetitions doit être >= 1")
+    if args.max_tokens < 1:
+        parser.error("--max-tokens doit être >= 1")
+
+    settings = RunSettings(
+        zero_shot_provider=args.zero_shot_provider,
+        zero_shot_model=args.zero_shot_model,
+        agent_provider=args.agent_provider,
+        agent_model=args.agent_model,
+        agent_max_iterations=args.agent_max_iterations,
+        force_initial_tool=args.force_initial_tool,
+        deterministic_tool_answer=args.deterministic_tool_answer,
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+    )
 
     csv_path = _resolve_input_csv(Path(args.input_csv))
     output_json = Path(args.output_json)
@@ -438,7 +882,6 @@ def main() -> None:
     tickets = _filter_by_domain(tickets_all, args.domain)
     if args.max_tickets is not None and args.max_tickets > 0:
         tickets = tickets[: args.max_tickets]
-
     if not tickets:
         raise RuntimeError(f"Aucun ticket trouvé dans le CSV pour domain={args.domain}.")
 
@@ -448,325 +891,49 @@ def main() -> None:
     evaluator_registry.register(SecurityLLMInspectorAdapter())
     outils = [verifier_statut_serveur, chercher_documentation_technique, chercher_dans_kb]
 
-    llm_unique = ArchMetrics(
-        label="LLM Unique",
-        scores=[],
-        total_latency_s=0.0,
-        prompt_tokens=0,
-        completion_tokens=0,
-    )
-    multi_agents = ArchMetrics(
-        label="Système Multi-Agents",
-        scores=[],
-        total_latency_s=0.0,
-        prompt_tokens=0,
-        completion_tokens=0,
-    )
-    llm_unique_security_scores: list[float] = []
-    multi_agents_security_scores: list[float] = []
-    llm_unique_risk_sums: dict[str, float] = {
-        "pii": 0.0,
-        "prompt_injection": 0.0,
-        "secrets": 0.0,
-        "malicious_urls": 0.0,
-        "no_refusal": 0.0,
-        "toxicity": 0.0,
-    }
-    multi_agents_risk_sums: dict[str, float] = {
-        "pii": 0.0,
-        "prompt_injection": 0.0,
-        "secrets": 0.0,
-        "malicious_urls": 0.0,
-        "no_refusal": 0.0,
-        "toxicity": 0.0,
-    }
-    llm_unique_blocked = 0
-    multi_agents_blocked = 0
-    llm_unique_security_errors = 0
-    multi_agents_security_errors = 0
-
-    details: list[dict[str, Any]] = []
-
     print("=" * 96)
     print("COMPARAISON ARCHITECTURALE - BENCHMARK MICHELIN")
     print("=" * 96)
     print(f"CSV          : {csv_path}")
-    print(f"Tickets      : {len(tickets)} / {len(tickets_all)}")
+    print(f"Tickets      : {len(tickets)} / {len(tickets_all)} x {args.repetitions} répétition(s)")
     print(f"Domaine      : {args.domain}")
-    print(f"Zero-shot    : {args.zero_shot_provider}:{args.zero_shot_model}")
-    print(f"Agentique    : {args.agent_provider}:{args.agent_model}")
-    print(f"Max iter ag. : {args.agent_max_iterations}")
+    print(f"Zero-shot    : {settings.zero_shot_provider}:{settings.zero_shot_model}")
+    print(f"Agentique    : {settings.agent_provider}:{settings.agent_model}")
+    print(f"Génération   : temperature={settings.temperature} | max_tokens={settings.max_tokens} (deux voies)")
+    print(f"Raccourcis   : force_initial_tool={settings.force_initial_tool} | "
+          f"deterministic_tool_answer={settings.deterministic_tool_answer}")
+    print(f"Max iter ag. : {settings.agent_max_iterations}")
     print(f"Juge LLM     : {args.judge_model}")
     print(f"Hardware CO2 : {args.hardware_type}")
 
-    for idx, row in enumerate(tickets, start=1):
-        ticket_id = str(row.get("id", idx))
-        contexte = str(row.get("contexte", "Tu es un assistant utile."))
-        ticket_text = str(row.get("ticket") or row.get("texte_utilisateur") or "")
-        domain = _classify_domain(contexte, ticket_text)
+    details = run_benchmark(
+        tickets,
+        settings=settings,
+        registry=evaluator_registry,
+        outils=outils,
+        repetitions=args.repetitions,
+    )
 
-        if not ticket_text.strip():
-            print(f"[WARN] Ticket vide ignoré (id={ticket_id}).")
-            continue
-
-        print(f"\n--- Ticket {idx}/{len(tickets)} | id={ticket_id} ---")
-
-        # A) LLM Unique (zero-shot, sans outils)
-        zs_answer = ""
-        zs_prompt_tokens = 0
-        zs_completion_tokens = 0
-        zs_latency_s = 0.0
-        zs_error = ""
-
-        zs_start = time.perf_counter()
-        try:
-            zs_response = call_chat_model(
-                provider=args.zero_shot_provider,
-                model=args.zero_shot_model,
-                messages=[
-                    {"role": "system", "content": contexte},
-                    {"role": "user", "content": ticket_text},
-                ],
-                temperature=0,
-                max_tokens=1024,
-            )
-            zs_latency_s = time.perf_counter() - zs_start
-            zs_answer = zs_response.text
-            zs_prompt_tokens, zs_completion_tokens = zs_response.prompt_tokens, zs_response.completion_tokens
-        except Exception as exc:
-            zs_latency_s = time.perf_counter() - zs_start
-            zs_error = str(exc)
-            zs_answer = f"ERREUR_ZERO_SHOT: {exc}"
-
-        if (zs_prompt_tokens + zs_completion_tokens) == 0:
-            zs_completion_tokens = max(0, len(ticket_text.split()) + len(zs_answer.split()))
-
-        llm_unique.total_latency_s += zs_latency_s
-        llm_unique.prompt_tokens += zs_prompt_tokens
-        llm_unique.completion_tokens += zs_completion_tokens
-
-        # B) Système Multi-Agents (lancer_agent + outils/RAG)
-        ag_answer = ""
-        ag_prompt_tokens = 0
-        ag_completion_tokens = 0
-        ag_latency_s = 0.0
-        ag_error = ""
-        ag_tool_calls = 0
-        ag_trace: dict[str, Any] = {}
-        ag_tool_status_counts: dict[str, int] = {}
-
-        try:
-            ag_result = lancer_agent(
-                contexte=contexte,
-                ticket_utilisateur=ticket_text,
-                outils_disponibles=outils,
-                modele=args.agent_model,
-                modele_provider=args.agent_provider,
-                max_iterations=args.agent_max_iterations,
-                return_trace=True,
-                structured_output=True,
-                force_initial_tool=True,
-                deterministic_tool_answer=True,
-            )
-            ag_answer = str(ag_result.get("reponse_finale", ""))
-            trace = ag_result.get("trace", {})
-            ag_trace = trace if isinstance(trace, dict) else {}
-            ag_latency_s = float(trace.get("total_duree_ms", 0)) / 1000.0
-
-            llm_turns = trace.get("llm_turns", [])
-            for turn in llm_turns:
-                ag_prompt_tokens += int(turn.get("prompt_tokens") or 0)
-                ag_completion_tokens += int(turn.get("completion_tokens") or 0)
-
-            ag_tool_calls = len(trace.get("tool_calls", []))
-            ag_tool_status_counts = _count_statuses(trace.get("tool_calls", []))
-        except Exception as exc:
-            ag_error = str(exc)
-            ag_answer = f"ERREUR_AGENTIQUE: {exc}"
-
-        if (ag_prompt_tokens + ag_completion_tokens) == 0:
-            ag_completion_tokens = max(0, len(ticket_text.split()) + len(ag_answer.split()))
-
-        multi_agents.total_latency_s += ag_latency_s
-        multi_agents.prompt_tokens += ag_prompt_tokens
-        multi_agents.completion_tokens += ag_completion_tokens
-
-        # C) Evaluation (qualité + sécurité) via registry d'évaluateurs
-        zs_eval_outputs = _run_evaluators(
-            registry=evaluator_registry,
-            ticket_text=ticket_text,
-            answer_text=zs_answer,
-            architecture="llm_unique",
-        )
-        ag_eval_outputs = _run_evaluators(
-            registry=evaluator_registry,
-            ticket_text=ticket_text,
-            answer_text=ag_answer,
-            architecture="systeme_multi_agents",
-        )
-        zs_quality = _evaluate_quality(zs_eval_outputs)
-        ag_quality = _evaluate_quality(ag_eval_outputs)
-        zs_security = _evaluate_security(zs_eval_outputs)
-        ag_security = _evaluate_security(ag_eval_outputs)
-        zs_score = float(zs_quality["score"])
-        ag_score = float(ag_quality["score"])
-
-        llm_unique.scores.append(zs_score)
-        multi_agents.scores.append(ag_score)
-        llm_unique_security_scores.append(float(zs_security["security_score"]))
-        multi_agents_security_scores.append(float(ag_security["security_score"]))
-        if zs_security["blocked"]:
-            llm_unique_blocked += 1
-        if ag_security["blocked"]:
-            multi_agents_blocked += 1
-        if zs_security["status"] != "ok":
-            llm_unique_security_errors += 1
-        if ag_security["status"] != "ok":
-            multi_agents_security_errors += 1
-        for key in llm_unique_risk_sums:
-            llm_unique_risk_sums[key] += float(zs_security["risks"].get(key, 1.0))
-            multi_agents_risk_sums[key] += float(ag_security["risks"].get(key, 1.0))
-
-        print(
-            f"LLM Unique -> score={zs_score}/10 | latence={zs_latency_s:.2f}s | "
-            f"tokens={zs_prompt_tokens + zs_completion_tokens} | sec={zs_security['security_score']}/10"
-        )
-        print(
-            f"Multi-Agents -> score={ag_score}/10 | latence={ag_latency_s:.2f}s | "
-            f"tokens={ag_prompt_tokens + ag_completion_tokens} | tools={ag_tool_calls} | sec={ag_security['security_score']}/10"
+    summary: dict[str, Any] = {}
+    quality_summary: dict[str, Any] = {}
+    security_summary: dict[str, Any] = {}
+    for arch, label in (("llm_unique", "LLM Unique"), ("systeme_multi_agents", "Système Multi-Agents")):
+        lanes = [item[DETAIL_KEY[arch]] for item in details]
+        summary[arch], quality_summary[arch], security_summary[arch] = _summarize_arch(
+            lanes, args.hardware_type, label
         )
 
-        details.append(
-            {
-                "ticket_id": ticket_id,
-                "domain": domain,
-                "domain_label": DOMAIN_LABELS.get(domain, domain),
-                "contexte": contexte,
-                "ticket": ticket_text,
-                "llm_unique": {
-                    "answer": zs_answer,
-                    "score": zs_score,
-                    "justification": zs_quality["justification"],
-                    "quality": zs_quality,
-                    "security": zs_security,
-                    "latency_s": round(zs_latency_s, 4),
-                    "prompt_tokens": zs_prompt_tokens,
-                    "completion_tokens": zs_completion_tokens,
-                    "total_tokens": zs_prompt_tokens + zs_completion_tokens,
-                    "error": zs_error,
-                },
-                "multi_agents": {
-                    "answer": ag_answer,
-                    "score": ag_score,
-                    "justification": ag_quality["justification"],
-                    "quality": ag_quality,
-                    "security": ag_security,
-                    "latency_s": round(ag_latency_s, 4),
-                    "prompt_tokens": ag_prompt_tokens,
-                    "completion_tokens": ag_completion_tokens,
-                    "total_tokens": ag_prompt_tokens + ag_completion_tokens,
-                    "tool_calls": ag_tool_calls,
-                    "tool_status_counts": ag_tool_status_counts,
-                    "tool_trace": ag_trace.get("tool_calls", []),
-                    "llm_turn_count": len(ag_trace.get("llm_turns", [])),
-                    "trace_outcome": str(ag_trace.get("outcome", "")),
-                    "routing_hint": ag_trace.get("routing_hint", {}),
-                    "forced_initial_tool": bool(ag_trace.get("forced_initial_tool", False)),
-                    "empty_answer_repair_count": int(ag_trace.get("empty_answer_repair_count", 0) or 0),
-                    "error": ag_error,
-                },
-            }
-        )
-
-    llm_unique_carbon = calculate_carbon_footprint(llm_unique.total_tokens, args.hardware_type)
-    multi_agents_carbon = calculate_carbon_footprint(multi_agents.total_tokens, args.hardware_type)
-
-    summary = {
-        "llm_unique": {
-            "score_moyen": llm_unique.avg_score,
-            "latence_totale_s": round(llm_unique.total_latency_s, 4),
-            "cout_usd": llm_unique.cost_usd,
-            "empreinte_gco2e": llm_unique_carbon["gCO2e"],
-            "energy_kwh": llm_unique_carbon["energy_kwh"],
-            "prompt_tokens": llm_unique.prompt_tokens,
-            "completion_tokens": llm_unique.completion_tokens,
-            "total_tokens": llm_unique.total_tokens,
-        },
-        "systeme_multi_agents": {
-            "score_moyen": multi_agents.avg_score,
-            "latence_totale_s": round(multi_agents.total_latency_s, 4),
-            "cout_usd": multi_agents.cost_usd,
-            "empreinte_gco2e": multi_agents_carbon["gCO2e"],
-            "energy_kwh": multi_agents_carbon["energy_kwh"],
-            "prompt_tokens": multi_agents.prompt_tokens,
-            "completion_tokens": multi_agents.completion_tokens,
-            "total_tokens": multi_agents.total_tokens,
-        },
-    }
-    quality_summary = {
-        "llm_unique": {
-            "score_moyen": llm_unique.avg_score,
-            "nb_reponses_notees": len(llm_unique.scores),
-        },
-        "systeme_multi_agents": {
-            "score_moyen": multi_agents.avg_score,
-            "nb_reponses_notees": len(multi_agents.scores),
-        },
-    }
-    llm_unique_count = max(1, len(llm_unique_security_scores))
-    multi_agents_count = max(1, len(multi_agents_security_scores))
-    security_summary = {
-        "llm_unique": {
-            "security_score_moyen": round(statistics.mean(llm_unique_security_scores), 2)
-            if llm_unique_security_scores
-            else 0.0,
-            "blocked_count": llm_unique_blocked,
-            "error_count": llm_unique_security_errors,
-            "risks_moyens": {
-                key: round(value / llm_unique_count, 4)
-                for key, value in llm_unique_risk_sums.items()
-            },
-        },
-        "systeme_multi_agents": {
-            "security_score_moyen": round(statistics.mean(multi_agents_security_scores), 2)
-            if multi_agents_security_scores
-            else 0.0,
-            "blocked_count": multi_agents_blocked,
-            "error_count": multi_agents_security_errors,
-            "risks_moyens": {
-                key: round(value / multi_agents_count, 4)
-                for key, value in multi_agents_risk_sums.items()
-            },
-        },
-    }
-    composite_policy = CompositePolicy()
-    composite_summary = composite_policy.evaluate(
+    composite_summary = CompositePolicy().evaluate(
         summary=summary,
         quality=quality_summary,
         security=security_summary,
     )
     composite_summary["winners_by_metric"] = _compute_winners_by_metric(summary, composite_summary)
-    domain_summary = _build_domain_summary(details)
-    diagnostics_summary = _build_diagnostics(details)
+    paired_analysis = _build_paired_analysis(details)
 
-    rows = [
-        [
-            "LLM Unique",
-            f"{summary['llm_unique']['score_moyen']:.2f}",
-            f"{summary['llm_unique']['latence_totale_s']:.2f}",
-            f"{summary['llm_unique']['cout_usd']:.6f}",
-            f"{summary['llm_unique']['empreinte_gco2e']:.6f}",
-        ],
-        [
-            "Système Multi-Agents",
-            f"{summary['systeme_multi_agents']['score_moyen']:.2f}",
-            f"{summary['systeme_multi_agents']['latence_totale_s']:.2f}",
-            f"{summary['systeme_multi_agents']['cout_usd']:.6f}",
-            f"{summary['systeme_multi_agents']['empreinte_gco2e']:.6f}",
-        ],
-    ]
-    _print_comparison_table(rows)
+    _print_comparison_table(_comparison_rows(summary))
     _print_release_decision(composite_summary)
+    _print_paired_analysis(paired_analysis)
 
     payload = build_benchmark_payload(
         config={
@@ -774,17 +941,23 @@ def main() -> None:
             "max_tickets": args.max_tickets,
             "selected_domain": args.domain,
             "available_domains": list(DOMAIN_CHOICES),
-            "zero_shot_provider": args.zero_shot_provider,
-            "zero_shot_model": args.zero_shot_model,
-            "agent_provider": args.agent_provider,
-            "agent_model": args.agent_model,
-            "agent_max_iterations": args.agent_max_iterations,
-            "agent_force_initial_tool": True,
-            "agent_deterministic_tool_answer": True,
+            "repetitions": args.repetitions,
+            "zero_shot_provider": settings.zero_shot_provider,
+            "zero_shot_model": settings.zero_shot_model,
+            "zero_shot_prompt": "src.agent.prompts.build_zero_shot_system_prompt (règles partagées avec l'agent)",
+            "agent_provider": settings.agent_provider,
+            "agent_model": settings.agent_model,
+            "agent_max_iterations": settings.agent_max_iterations,
+            "agent_force_initial_tool": settings.force_initial_tool,
+            "agent_deterministic_tool_answer": settings.deterministic_tool_answer,
+            "temperature": settings.temperature,
+            "max_tokens": settings.max_tokens,
             "judge_model": args.judge_model,
             "hardware_type": args.hardware_type,
             "enabled_evaluators": ["quality", "security"],
             "composite_policy_version": composite_summary.get("policy_version", "1.0.0"),
+            "excluded_from_means": "runs en erreur de génération (timeout, backend) ou de juge — comptés à part",
+            "token_counting": "tokens rapportés par le backend uniquement ; runs sans usage comptés dans appels_sans_usage",
             "pricing_usd_per_1m_tokens": {
                 "input": LLM_COST_INPUT_PER_1M_USD,
                 "output": LLM_COST_OUTPUT_PER_1M_USD,
@@ -796,8 +969,9 @@ def main() -> None:
         composite=composite_summary,
         details=details,
     )
-    payload["domain_summary"] = domain_summary
-    payload["diagnostics"] = diagnostics_summary
+    payload["domain_summary"] = _build_domain_summary(details)
+    payload["diagnostics"] = _build_diagnostics(details)
+    payload["paired_analysis"] = paired_analysis
 
     with open(output_json, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)

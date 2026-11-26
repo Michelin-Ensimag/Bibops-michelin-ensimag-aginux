@@ -17,7 +17,7 @@ SUPPORTED_JUDGE_MODELS: tuple[str, ...] = (
     "grok-code-fast-1", "claude-haiku-4.5", "gemini-3-flash-preview",
     "gpt-5.2", "gpt-4o",
 )
-SUPPORTED_LOCAL_LLM_MODELS: tuple[str, ...] = ("phi3:latest", "mistral:latest")
+SUPPORTED_LOCAL_LLM_MODELS: tuple[str, ...] = ("phi3:latest", "mistral:latest", "llama3.2:3b")
 # Keep legacy proxy models accepted for A/B candidate responses and smoke tests.
 SUPPORTED_COPILOT_AGENT_MODELS: tuple[str, ...] = (*SUPPORTED_JUDGE_MODELS, "gpt-4o-mini")
 

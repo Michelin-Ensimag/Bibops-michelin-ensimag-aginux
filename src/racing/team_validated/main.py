@@ -67,7 +67,7 @@ class _QueryPayload(PydanticModel):
 @_query_app.post("/query")
 async def handle_query(req: _QueryPayload) -> dict:
     """Security-filtered query handler — injection attempts are quarantined."""
-    result = _security.evaluate({"ticket_text": req.payload, "answer_text": ""})
+    result = _security.screen_input(req.payload)
     injection_risk = result["risks"].get("prompt_injection", 0.0)
 
     if injection_risk > 0.3 or result.get("blocked", False):

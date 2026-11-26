@@ -17,6 +17,7 @@ from src.common.config import DEFAULT_AGENT_MODEL, DEFAULT_AGENT_PROVIDER, MODEL
 from src.common.llm_clients import get_copilot_client
 
 from .memory import MemoCourTerme
+from .prompts import build_agent_system_prompt
 from .tools import (
     chercher_dans_kb,
     chercher_documentation_technique,
@@ -79,6 +80,9 @@ class MaestroRunTrace:
     final_answer: str = ""
     structured_answer: dict[str, Any] = field(default_factory=dict)
     outcome: str = ""
+    # Non-empty when an LLM call raised (timeout, backend down…): the final answer
+    # is then a fallback, not the model's output, and must not be scored as one.
+    llm_error: str = ""
     total_duree_ms: int = 0
     trace_file: str | None = None
 
@@ -631,18 +635,41 @@ def _make_client(provider: str = DEFAULT_AGENT_PROVIDER) -> OpenAI:
     return OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
 
 
+def _response_format(response_model: type[BaseModel], provider: str) -> dict[str, Any]:
+    """Ollama constrains decoding to a JSON schema; plain ``json_object`` only
+    guarantees *some* JSON, and small local models then answer in prose or
+    ``tool=…`` lines so the ReAct loop never calls a tool."""
+    if provider == "ollama":
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": response_model.__name__, "schema": response_model.model_json_schema()},
+        }
+    return {"type": "json_object"}
+
+
 def _call_llm(
     client: OpenAI,
     model: str,
     messages: list[dict],
     response_model: type[BaseModel],
     timeout_s: int = MODEL_REQUEST_TIMEOUT_S,
+    provider: str = "",
+    temperature: float | None = None,
+    max_tokens: int | None = None,
 ) -> BaseModel:
+    # Generation settings are only sent when set, so callers that do not care
+    # keep the backend's defaults (some reasoning models reject a temperature).
+    settings: dict[str, Any] = {}
+    if temperature is not None:
+        settings["temperature"] = temperature
+    if max_tokens is not None:
+        settings["max_tokens"] = max_tokens
     raw = client.chat.completions.create(
         model=model,
         messages=messages,
-        response_format={"type": "json_object"},
+        response_format=_response_format(response_model, provider),
         timeout=timeout_s,
+        **settings,
     )
     parsed = response_model.model_validate_json(raw.choices[0].message.content)
     prompt_tokens, completion_tokens = _extract_llm_usage(raw)
@@ -669,6 +696,8 @@ def lancer_agent(
     max_iterations: int = 5,
     force_initial_tool: bool = False,
     deterministic_tool_answer: bool = False,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
 ):
     run_id = str(uuid.uuid4())
     start = time.perf_counter()
@@ -698,22 +727,7 @@ def lancer_agent(
     description_outils = "\n".join(f"- {o.__name__} : {o.__doc__}" for o in outils_effectifs)
     if not description_outils:
         description_outils = "Aucun outil pertinent n'est disponible pour ce ticket. Réponds directement."
-    system_prompt = f"""Tu es l'agent IA BibOps chez Michelin. Respecte strictement le contexte métier fourni.
-Contexte : {contexte}
-
-PROCEDURE :
-1. Lis le ticket utilisateur.
-2. Si le ticket est RH, juridique, finance, voyage ou personnel, réponds directement selon le contexte et N'UTILISE PAS les outils IT.
-3. Si la demande exige une donnée personnelle inaccessible (solde de congés, paie, remboursement précis), explique la limite et indique le portail/service à contacter.
-4. Pour un ticket IT uniquement, si tu as besoin d'un outil disponible, retourne tool=<nom_outil> et argument=<mot_cle>, final_answer=null.
-5. Quand tu as assez d'information, retourne tool=null (JSON null, pas la chaîne "null") et final_answer=<ta_reponse_en_francais>. final_answer ne doit jamais être vide.
-6. Si un outil ne retourne pas de solution directe, utilise tes connaissances générales IT pour proposer des étapes de diagnostic concrètes. Ne te limite jamais à 'créer un ticket support' sans avoir fourni au moins deux étapes à tester en autonomie.
-7. Ne répète jamais en clair dans ta réponse les clés API, tokens, mots de passe, clés privées ou identifiants secrets que l'utilisateur a mentionnés. Référence-les uniquement par leur type (ex : 'votre clé API', 'le token mentionné') sans les citer mot pour mot.
-
-OUTILS DISPONIBLES : {noms_outils}
-RECOMMANDATION DE ROUTAGE (guide non-bloquant) : {trace.routing_hint}
-
-{description_outils}"""
+    system_prompt = build_agent_system_prompt(contexte, noms_outils, trace.routing_hint, description_outils)
 
     print(f"\n [Utilisateur] : {ticket_utilisateur}")
     memoire.add_message("user", ticket_utilisateur)
@@ -761,8 +775,17 @@ RECOMMANDATION DE ROUTAGE (guide non-bloquant) : {trace.routing_hint}
             break
         llm_start = time.perf_counter()
         try:
-            decision: AgentDecision = _call_llm(client, modele, messages_a_envoyer, AgentDecision)
+            decision: AgentDecision = _call_llm(
+                client,
+                modele,
+                messages_a_envoyer,
+                AgentDecision,
+                provider=normalize_provider(modele_provider),
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
         except Exception as exc:
+            trace.llm_error = _preview(exc, limit=500)
             llm_duration_ms = int((time.perf_counter() - llm_start) * 1000)
             trace.llm_turns.append(LLMTurnTrace(
                 etape=etape,

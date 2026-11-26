@@ -39,7 +39,8 @@ class LLMProfessor:
     Wraps LLMJudge with an IT-support-specific prompt, RCA context, and SQLite persistence.
     """
 
-    def __init__(self, db_path: str, modele_juge: str = DEFAULT_JUDGE_MODEL, client: _OpenAI | None = None):
+    def __init__(self, db_path: str | None, modele_juge: str = DEFAULT_JUDGE_MODEL, client: _OpenAI | None = None):
+        # None disables persistence (benchmarks keep their verdicts in their own JSON output).
         self.db_path = db_path
         self._judge = LLMJudge(
             client=client if client is not None else get_copilot_client(),
@@ -113,12 +114,19 @@ class LLMProfessor:
         return nb_evalues
 
     def _sauvegarder_en_base(self, ticket_id, modele, reponse, temps, note, justification) -> None:
-        with sqlite3.connect(self.db_path) as conn:
-            conn.cursor().execute(
-                "INSERT INTO evaluations (ticket_id, modele, reponse_ia, temps_reponse_s, note_juge, justification_juge) VALUES (?, ?, ?, ?, ?, ?)",
-                (ticket_id, modele, reponse, temps, note, justification),
-            )
-            conn.commit()
+        """Best-effort persistence: a failed write must never discard the judge's verdict."""
+        if not self.db_path:
+            return
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    "INSERT INTO evaluations (ticket_id, modele, reponse_ia, temps_reponse_s, note_juge, justification_juge) VALUES (?, ?, ?, ?, ?, ?)",
+                    (ticket_id, modele, reponse, temps, note, justification),
+                )
+                conn.commit()
+        except sqlite3.Error as exc:
+            print(f"[DB] Évaluation non persistée ({exc}) — lancez `bibops dev init-db`. Le score est conservé.")
+            return
         print("[DB] Évaluation sauvegardée dans la table 'evaluations'.")
 
 

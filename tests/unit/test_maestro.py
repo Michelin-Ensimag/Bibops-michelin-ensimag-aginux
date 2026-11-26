@@ -19,7 +19,7 @@ def make_fake_llm(decisions: list[AgentDecision]):
     """
     it = iter(decisions)
 
-    def _mock(client, model, messages, response_model):
+    def _mock(client, model, messages, response_model, **_kwargs):
         return next(it)
 
     return _mock
@@ -284,3 +284,70 @@ ESCALADE : Si l'écran noir persiste : ticket niveau 2 collaboration Microsoft 3
         assert mock_llm.call_count >= 2
         second_call_messages = str(mock_llm.call_args_list[1])
         assert "n'existe pas" in second_call_messages
+
+
+class TestGenerationSettingsAndLlmErrors:
+    """The architecture benchmark needs (a) identical generation settings on both
+    lanes and (b) a reliable flag for runs whose LLM call failed, so infrastructure
+    failures are excluded instead of being judged as answers."""
+
+    def test_llm_exception_is_recorded_in_trace(self):
+        with patch("src.agent.maestro._call_llm", side_effect=RuntimeError("Connection refused")), \
+             patch("src.agent.maestro._make_client", return_value=None):
+            result = lancer_agent("Support IT", "Outlook plante au démarrage.", outils_disponibles=[], return_trace=True)
+
+        assert "Connection refused" in result["trace"]["llm_error"]
+
+    def test_completed_run_has_empty_llm_error(self):
+        decisions = [AgentDecision(tool=None, final_answer="Redémarrez Outlook en mode sans échec.")]
+        with patch("src.agent.maestro._call_llm", side_effect=make_fake_llm(decisions)), \
+             patch("src.agent.maestro._make_client", return_value=None):
+            result = lancer_agent("Support IT", "Outlook plante au démarrage.", outils_disponibles=[], return_trace=True)
+
+        assert result["trace"]["llm_error"] == ""
+
+    def test_temperature_and_max_tokens_reach_the_backend(self):
+        from tests._fakes.fake_openai import FakeOpenAI, make_response
+
+        client = FakeOpenAI(make_response('{"tool": null, "final_answer": "Redémarrez Outlook."}'))
+        with patch("src.agent.maestro._make_client", return_value=client):
+            lancer_agent("Support IT", "Outlook plante.", outils_disponibles=[],
+                         modele_provider="copilot", temperature=0.3, max_tokens=700)
+
+        assert client.calls[0]["temperature"] == 0.3
+        assert client.calls[0]["max_tokens"] == 700
+
+    def test_backend_defaults_kept_when_settings_omitted(self):
+        from tests._fakes.fake_openai import FakeOpenAI, make_response
+
+        client = FakeOpenAI(make_response('{"tool": null, "final_answer": "Redémarrez Outlook."}'))
+        with patch("src.agent.maestro._make_client", return_value=client):
+            lancer_agent("Support IT", "Outlook plante.", outils_disponibles=[], modele_provider="copilot")
+
+        assert "temperature" not in client.calls[0]
+        assert "max_tokens" not in client.calls[0]
+
+
+class TestSchemaConstrainedDecisions:
+    """On Ollama the agent's reply is constrained to the AgentDecision JSON schema.
+
+    Plain ``json_object`` mode only guarantees *some* JSON; small local models then
+    drift into prose or ``tool=…`` lines and the ReAct loop never calls a tool.
+    """
+
+    def _run(self, provider: str):
+        from tests._fakes.fake_openai import FakeOpenAI, make_response
+
+        client = FakeOpenAI(make_response('{"tool": null, "argument": null, "final_answer": "Redémarrez Outlook."}'))
+        with patch("src.agent.maestro._make_client", return_value=client):
+            lancer_agent("Support IT", "Outlook plante.", outils_disponibles=[], modele_provider=provider)
+        return client.calls[0]["response_format"]
+
+    def test_ollama_receives_the_agent_decision_schema(self):
+        response_format = self._run("ollama")
+
+        assert response_format["type"] == "json_schema"
+        assert response_format["json_schema"]["schema"] == AgentDecision.model_json_schema()
+
+    def test_copilot_keeps_plain_json_mode(self):
+        assert self._run("copilot") == {"type": "json_object"}

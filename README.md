@@ -86,7 +86,7 @@ Results land in `data/outputs/benchmark/comparison_results.json`; charts via `bi
 
 ### `bench compare-archs` — head-to-head benchmark
 
-Streams each ticket through both architectures, asks the LLM judge to score both answers (with `bench position-bias` available to detect order-dependent grading), and writes a schema-validated JSON report. The agent uses three tools: `verifier_statut_serveur` (SQLite), `chercher_dans_kb` (JSON KB), and `chercher_documentation_technique` (ChromaDB RAG).
+Streams each ticket through both architectures, asks the LLM judge to score both answers (with `bench position-bias` available to detect order-dependent grading), and writes a schema-validated JSON report. The comparison is controlled: both lanes get the same instructions (`src/agent/prompts.py`) and the same `--temperature` / `--max-tokens`; the agent's LLM output is constrained to the `AgentDecision` JSON schema on Ollama; runs whose generation or judging failed are excluded from the means (never scored 0); token counts are backend-reported only; `--repetitions` (default 3) and `paired_analysis` test agent − zero-shot per ticket (sign test, exact Wilcoxon, bootstrap CI). The keyword-forced first tool and KB-template answers are opt-in (`--force-initial-tool`, `--deterministic-tool-answer`). The agent uses three tools: `verifier_statut_serveur` (SQLite), `chercher_dans_kb` (JSON KB), and `chercher_documentation_technique` (ChromaDB RAG).
 
 ### `racing adversarial` — multi-agent live arena
 
@@ -121,7 +121,7 @@ All commands are exposed under the `bibops` entry point — no `PYTHONPATH` need
 | | `hub` | Start hub only on `localhost:8000` |
 | | `arena` | Full arena: hub + 3 legacy teams |
 | | `adversarial` | 4-team adversarial arena (A / B / C / Ψ) |
-| `dev` | `init-db` | Create the SQLite schema |
+| `dev` | `init-db` | Create the SQLite schema (server status + judge tables) and seed reference servers |
 | | `build-vectordb` | Ingest the KB into ChromaDB (needs Ollama) |
 | | `mcp-server` | Run the MCP tool server (stdio) |
 | | `coverage-gates` | Enforce coverage gates from `coverage.json` |

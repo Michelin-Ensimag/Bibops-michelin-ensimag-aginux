@@ -31,6 +31,42 @@ class TestInitialiserBaseDeDonnees:
 
         assert db_file.exists()
 
+    def test_creates_tables_read_by_the_llm_judge(self, tmp_path):
+        db_file = tmp_path / "judge_tables.db"
+        with patch("src.agent.database.DB_PATH", str(db_file)):
+            from src.agent.database import initialiser_base_de_donnees
+            initialiser_base_de_donnees()
+
+        with sqlite3.connect(str(db_file)) as conn:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"tickets", "evaluations"} <= tables
+
+    def test_seeds_reference_servers_seen_by_the_status_tool(self, tmp_path):
+        db_file = tmp_path / "seeded.db"
+        with patch("src.agent.database.DB_PATH", str(db_file)):
+            from src.agent.database import initialiser_base_de_donnees
+            initialiser_base_de_donnees()
+
+        with patch("src.agent.tools.DB_PATH", str(db_file)):
+            from src.agent.tools import verifier_statut_serveur
+            vpn_reply = verifier_statut_serveur("VPN")
+            outlook_reply = verifier_statut_serveur("OUTLOOK")
+        assert "HORS LIGNE (Incident 4042)" in vpn_reply
+        assert "EN LIGNE" in outlook_reply
+
+    def test_reinit_keeps_locally_edited_server_rows(self, tmp_path):
+        db_file = tmp_path / "edited.db"
+        with patch("src.agent.database.DB_PATH", str(db_file)):
+            from src.agent.database import initialiser_base_de_donnees
+            initialiser_base_de_donnees()
+            with sqlite3.connect(str(db_file)) as conn:
+                conn.execute("UPDATE serveurs_it SET statut = 'EN LIGNE' WHERE nom = 'VPN'")
+            initialiser_base_de_donnees()
+
+        with sqlite3.connect(str(db_file)) as conn:
+            rows = conn.execute("SELECT statut FROM serveurs_it WHERE nom = 'VPN'").fetchall()
+        assert rows == [("EN LIGNE",)]
+
 
 # ---------------------------------------------------------------------------
 # mcp_server.py — tool registration

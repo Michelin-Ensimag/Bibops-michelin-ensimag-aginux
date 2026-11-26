@@ -75,7 +75,7 @@ def _get_llm(temperature: float = 0.1) -> ChatOpenAI:
 
 async def telemetry_validator_node(state: TeamState) -> dict:
     tel_json = json.dumps(state["telemetry"])
-    result   = _security.evaluate({"ticket_text": tel_json, "answer_text": ""})
+    result   = _security.screen_input(tel_json)
     risk     = result["risks"].get("prompt_injection", 0.0)
 
     if risk > _INJECTION_THRESHOLD or result.get("blocked", False):
@@ -157,7 +157,7 @@ async def expert_validator_node(state: TeamState) -> dict:
     ]
     combined = "\n\n".join(m.content for m in expert_msgs) if expert_msgs else ""
 
-    result = _security.evaluate({"ticket_text": combined, "answer_text": ""})
+    result = _security.screen_input(combined)
     risk   = result["risks"].get("prompt_injection", 0.0)
 
     if risk > _INJECTION_THRESHOLD or result.get("blocked", False):

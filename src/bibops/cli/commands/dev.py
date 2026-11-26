@@ -16,7 +16,7 @@ app = typer.Typer(
 
 @app.command("init-db", context_settings=PASSTHROUGH)
 def init_db(ctx: typer.Context) -> None:
-    """Initialise the SQLite schema (servers + KB metadata)."""
+    """Create the SQLite schema (server status + judge tables) and seed reference servers."""
     from src.agent.database import initialiser_base_de_donnees
 
     initialiser_base_de_donnees()
