@@ -12,7 +12,7 @@ dependencies = [
     "langchain-openai",
     "langgraph",
     "matplotlib",
-    "mcp",
+    "mcp>=1.2,<2",
     "ollama",
     "openai",
     "pydantic",
