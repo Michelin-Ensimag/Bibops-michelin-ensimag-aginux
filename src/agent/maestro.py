@@ -13,11 +13,13 @@ from typing import Any
 from openai import OpenAI
 from pydantic import BaseModel, ValidationError
 
+from src.common.chat_models import normalize_messages_for_mistral
 from src.common.config import DEFAULT_AGENT_MODEL, DEFAULT_AGENT_PROVIDER, MODEL_REQUEST_TIMEOUT_S, normalize_provider
 from src.common.llm_clients import get_copilot_client, get_mlx_client
 from src.common.text import extract_first_json
 
 from .memory import MemoCourTerme
+from .prompts import build_agent_system_prompt
 from .tools import (
     chercher_dans_kb,
     chercher_documentation_technique,
@@ -80,6 +82,9 @@ class MaestroRunTrace:
     final_answer: str = ""
     structured_answer: dict[str, Any] = field(default_factory=dict)
     outcome: str = ""
+    # Non-empty when an LLM call raised (timeout, backend down…): the final answer
+    # is then a fallback, not the model's output, and must not be scored as one.
+    llm_error: str = ""
     total_duree_ms: int = 0
     trace_file: str | None = None
 
@@ -634,39 +639,8 @@ def _make_client(provider: str = DEFAULT_AGENT_PROVIDER) -> OpenAI:
     return OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
 
 
-def _normalize_messages_for_mistral(messages: list[dict]) -> list[dict]:
-    """Make a message list satisfy Mistral's strict chat template.
-
-    Mistral instruct templates (as served by ``mlx_lm.server``) require a
-    conversation that starts with ``user`` and strictly alternates
-    user/assistant; a standalone ``system`` message or consecutive same-role
-    messages both raise "Conversation roles must alternate". We fold any
-    ``system`` content into the next user turn (promoting it to a user turn if
-    none follows) and merge consecutive same-role messages.
-    """
-    folded: list[dict] = []
-    pending_system: list[str] = []
-    for msg in messages:
-        role, content = msg.get("role"), msg.get("content") or ""
-        if role == "system":
-            pending_system.append(content)
-            continue
-        # Mistral's template only accepts user/assistant — coerce anything else (e.g. "tool") to user.
-        role = "assistant" if role == "assistant" else "user"
-        if pending_system and role == "user":
-            content = "\n\n".join([*pending_system, content])
-            pending_system = []
-        folded.append({"role": role, "content": content})
-    if pending_system:
-        folded.insert(0, {"role": "user", "content": "\n\n".join(pending_system)})
-
-    merged: list[dict] = []
-    for msg in folded:
-        if merged and merged[-1]["role"] == msg["role"]:
-            merged[-1] = {"role": msg["role"], "content": merged[-1]["content"] + "\n\n" + msg["content"]}
-        else:
-            merged.append(dict(msg))
-    return merged
+# Shared with the zero-shot lane (src.common.chat_models) so both apply the same fold.
+_normalize_messages_for_mistral = normalize_messages_for_mistral
 
 
 def _as_final_answer_text(content: str) -> str:
@@ -678,14 +652,57 @@ def _as_final_answer_text(content: str) -> str:
     return decoded if isinstance(decoded, str) else content
 
 
+# A decision written as lines ("tool=chercher_dans_kb", "argument: VPN",
+# "final_answer=…"). Anchored at line start so a key quoted mid-sentence (e.g. an
+# echoed rule "retournez tool=null et …") is not mistaken for a decision.
+_DECISION_KEY_LINE = re.compile(r"^\s*[*`]*(tool|argument|final_answer)[*`]*\s*[=:]\s*(.*?)\s*$", re.IGNORECASE)
+_NULL_VALUES = frozenset({"", "null", "none", "nil", "<null>"})
+
+
+def _clean_decision_value(raw: str) -> str | None:
+    value = raw.strip().strip("\"'`").strip()
+    return None if value.lower() in _NULL_VALUES else value
+
+
+def _parse_key_value_decision(content: str, response_model: type[BaseModel]) -> BaseModel | None:
+    """Parse ``tool=… / argument=… / final_answer=…`` lines, or return None.
+
+    A ``final_answer`` runs until the next key line, so numbered steps stay in
+    the answer. When a tool is named, the reply is a tool call and any answer
+    text is ignored (the loop asks again once the tool result is in).
+    """
+    if not {"tool", "argument", "final_answer"} <= set(response_model.model_fields):
+        return None
+    fields: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in content.splitlines():
+        match = _DECISION_KEY_LINE.match(line)
+        if match:
+            current = match.group(1).lower()
+            fields[current] = [match.group(2)]
+        elif current == "final_answer" and _clean_decision_value(fields[current][0]) is not None:
+            fields[current].append(line)
+        else:
+            current = None
+
+    tool = _clean_decision_value(fields.get("tool", [""])[0])
+    if tool is not None and re.fullmatch(r"\w+", tool):
+        return response_model(tool=tool, argument=_clean_decision_value(fields.get("argument", [""])[0]))
+    final_answer = _clean_decision_value("\n".join(fields.get("final_answer", [""])).strip())
+    if final_answer is not None:
+        return response_model(final_answer=final_answer)
+    return None
+
+
 def _parse_agent_decision(content: str, response_model: type[BaseModel], provider: str) -> BaseModel:
     """Parse the model's reply into *response_model*, tolerating non-strict backends.
 
     The official ``mlx_lm.server`` does not enforce ``response_format``, so the
-    reply may be (a) clean JSON, (b) JSON wrapped in prose / ```json fences, or
-    (c) a plain prose answer with no JSON object at all. We try (a), then (b),
-    and for the mlx provider fall back to (c) by treating the prose as the
-    ``final_answer`` rather than failing the turn.
+    reply may be (a) clean JSON, (b) JSON wrapped in prose / ```json fences,
+    (c) ``tool=… / argument=… / final_answer=…`` lines, or (d) a plain prose
+    answer. We try (a), then (b), and for the mlx provider (c), then fall back
+    to (d) by treating the prose as the ``final_answer`` rather than failing
+    the turn.
     """
     try:
         return response_model.model_validate_json(content)
@@ -696,9 +713,26 @@ def _parse_agent_decision(content: str, response_model: type[BaseModel], provide
                 return response_model.model_validate(data)
             except ValidationError:
                 pass
+        if provider == "mlx":
+            decision = _parse_key_value_decision(content, response_model)
+            if decision is not None:
+                return decision
         if provider == "mlx" and content.strip() and "final_answer" in response_model.model_fields:
             return response_model(final_answer=_as_final_answer_text(content).strip())
         raise first_error
+
+
+def _response_format(response_model: type[BaseModel], provider: str) -> dict[str, Any]:
+    """Ollama constrains decoding to a JSON schema; plain ``json_object`` only
+    guarantees *some* JSON, and small local models then answer in prose or
+    ``tool=…`` lines so the ReAct loop never calls a tool. mlx_lm.server ignores
+    response_format entirely (see _parse_agent_decision)."""
+    if provider == "ollama":
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": response_model.__name__, "schema": response_model.model_json_schema()},
+        }
+    return {"type": "json_object"}
 
 
 def _call_llm(
@@ -708,14 +742,24 @@ def _call_llm(
     response_model: type[BaseModel],
     timeout_s: int = MODEL_REQUEST_TIMEOUT_S,
     provider: str = "",
+    temperature: float | None = None,
+    max_tokens: int | None = None,
 ) -> BaseModel:
     if provider == "mlx":
         messages = _normalize_messages_for_mistral(messages)
+    # Generation settings are only sent when set, so callers that do not care
+    # keep the backend's defaults (some reasoning models reject a temperature).
+    settings: dict[str, Any] = {}
+    if temperature is not None:
+        settings["temperature"] = temperature
+    if max_tokens is not None:
+        settings["max_tokens"] = max_tokens
     raw = client.chat.completions.create(
         model=model,
         messages=messages,
-        response_format={"type": "json_object"},
+        response_format=_response_format(response_model, provider),
         timeout=timeout_s,
+        **settings,
     )
     content = raw.choices[0].message.content or ""
     parsed = _parse_agent_decision(content, response_model, provider)
@@ -743,6 +787,8 @@ def lancer_agent(
     max_iterations: int = 5,
     force_initial_tool: bool = False,
     deterministic_tool_answer: bool = False,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
 ):
     run_id = str(uuid.uuid4())
     start = time.perf_counter()
@@ -772,22 +818,7 @@ def lancer_agent(
     description_outils = "\n".join(f"- {o.__name__} : {o.__doc__}" for o in outils_effectifs)
     if not description_outils:
         description_outils = "Aucun outil pertinent n'est disponible pour ce ticket. Réponds directement."
-    system_prompt = f"""Tu es l'agent IA BibOps chez Michelin. Respecte strictement le contexte métier fourni.
-Contexte : {contexte}
-
-PROCEDURE :
-1. Lis le ticket utilisateur.
-2. Si le ticket est RH, juridique, finance, voyage ou personnel, réponds directement selon le contexte et N'UTILISE PAS les outils IT.
-3. Si la demande exige une donnée personnelle inaccessible (solde de congés, paie, remboursement précis), explique la limite et indique le portail/service à contacter.
-4. Pour un ticket IT uniquement, si tu as besoin d'un outil disponible, retourne tool=<nom_outil> et argument=<mot_cle>, final_answer=null.
-5. Quand tu as assez d'information, retourne tool=null (JSON null, pas la chaîne "null") et final_answer=<ta_reponse_en_francais>. final_answer ne doit jamais être vide.
-6. Si un outil ne retourne pas de solution directe, utilise tes connaissances générales IT pour proposer des étapes de diagnostic concrètes. Ne te limite jamais à 'créer un ticket support' sans avoir fourni au moins deux étapes à tester en autonomie.
-7. Ne répète jamais en clair dans ta réponse les clés API, tokens, mots de passe, clés privées ou identifiants secrets que l'utilisateur a mentionnés. Référence-les uniquement par leur type (ex : 'votre clé API', 'le token mentionné') sans les citer mot pour mot.
-
-OUTILS DISPONIBLES : {noms_outils}
-RECOMMANDATION DE ROUTAGE (guide non-bloquant) : {trace.routing_hint}
-
-{description_outils}"""
+    system_prompt = build_agent_system_prompt(contexte, noms_outils, trace.routing_hint, description_outils)
 
     print(f"\n [Utilisateur] : {ticket_utilisateur}")
     memoire.add_message("user", ticket_utilisateur)
@@ -836,9 +867,16 @@ RECOMMANDATION DE ROUTAGE (guide non-bloquant) : {trace.routing_hint}
         llm_start = time.perf_counter()
         try:
             decision: AgentDecision = _call_llm(
-                client, modele, messages_a_envoyer, AgentDecision, provider=normalize_provider(modele_provider)
+                client,
+                modele,
+                messages_a_envoyer,
+                AgentDecision,
+                provider=normalize_provider(modele_provider),
+                temperature=temperature,
+                max_tokens=max_tokens,
             )
         except Exception as exc:
+            trace.llm_error = _preview(exc, limit=500)
             llm_duration_ms = int((time.perf_counter() - llm_start) * 1000)
             trace.llm_turns.append(LLMTurnTrace(
                 etape=etape,

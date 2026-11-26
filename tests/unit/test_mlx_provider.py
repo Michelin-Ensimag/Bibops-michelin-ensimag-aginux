@@ -118,6 +118,85 @@ class TestCallChatModelMlx:
             )
         mock_copilot.assert_not_called()
 
+    # The cached mlx-community Mistral-7B-Instruct-v0.3 chat template raises
+    # "Conversation roles must alternate" on a [system, user] conversation, which
+    # crashed every zero-shot call of `bench compare-archs` on the default config.
+    def test_mlx_folds_system_message_into_first_user_turn(self):
+        from src.common.chat_models import call_chat_model
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = self._openai_response()
+
+        with patch("src.common.chat_models.get_mlx_client", return_value=mock_client):
+            call_chat_model(
+                provider="mlx",
+                model="mlx-community/Mistral-7B-Instruct-v0.3-4bit",
+                messages=[{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}],
+                validate=False,
+            )
+        sent = mock_client.chat.completions.create.call_args.kwargs["messages"]
+        assert sent == [{"role": "user", "content": "SYS\n\nhi"}]
+
+    def test_copilot_keeps_system_message(self):
+        from src.common.chat_models import call_chat_model
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = self._openai_response()
+
+        with patch("src.common.chat_models.get_copilot_client", return_value=mock_client):
+            call_chat_model(
+                provider="copilot",
+                model="gpt-4o",
+                messages=[{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}],
+                validate=False,
+            )
+        sent = mock_client.chat.completions.create.call_args.kwargs["messages"]
+        assert [m["role"] for m in sent] == ["system", "user"]
+
+
+class TestCallChatModelUsageReporting:
+    """Token counts must be real: a backend that omits usage must not look like 0 tokens used."""
+
+    def _call_mlx(self, response):
+        from src.common.chat_models import call_chat_model
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = response
+        with patch("src.common.chat_models.get_mlx_client", return_value=mock_client):
+            return call_chat_model(
+                provider="mlx",
+                model="mlx-community/Mistral-7B-Instruct-v0.3-4bit",
+                messages=[{"role": "user", "content": "hi"}],
+                validate=False,
+            )
+
+    def test_usage_reported_when_backend_returns_counts(self):
+        message = SimpleNamespace(content="ok")
+        usage = SimpleNamespace(prompt_tokens=3, completion_tokens=7)
+        result = self._call_mlx(SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage))
+        assert result.usage_reported is True
+
+    def test_usage_not_reported_when_backend_omits_counts(self):
+        message = SimpleNamespace(content="ok")
+        result = self._call_mlx(SimpleNamespace(choices=[SimpleNamespace(message=message)]))
+        assert result.usage_reported is False
+
+    def test_ollama_usage_reported_only_with_native_counters(self):
+        from src.common.chat_models import call_chat_model
+
+        fake_client = MagicMock()
+        fake_client.chat.side_effect = [
+            {"message": {"content": "a"}, "prompt_eval_count": 4, "eval_count": 6},
+            {"message": {"content": "b"}},
+        ]
+        with patch("src.common.chat_models.ollama.Client", return_value=fake_client):
+            with_counts = call_chat_model(provider="ollama", model="phi3:latest",
+                                          messages=[{"role": "user", "content": "x"}], validate=False)
+            without_counts = call_chat_model(provider="ollama", model="phi3:latest",
+                                             messages=[{"role": "user", "content": "x"}], validate=False)
+        assert with_counts.usage_reported is True
+        assert without_counts.usage_reported is False
+
 
 # ---------------------------------------------------------------------------
 # maestro — mlx client wiring + JSON-mode-tolerant parsing
@@ -292,3 +371,75 @@ class TestMlxProseFallback:
         client = _fake_llm_client("just prose, no json at all")
         with pytest.raises(Exception):
             _call_llm(client, "gpt-4o", [{"role": "user", "content": "x"}], AgentDecision, provider="copilot")
+
+
+# ---------------------------------------------------------------------------
+# maestro — key=value decisions (mlx path only)
+#
+# mlx_lm.server cannot constrain decoding, and Mistral-7B often writes its
+# decision as `tool=… / argument=… / final_answer=…` lines instead of JSON.
+# Treating that whole reply as prose made the agent show the raw lines to the
+# user and never call a tool. The samples below are real replies from the
+# 2026-11-26 compare-archs run.
+# ---------------------------------------------------------------------------
+
+_MLX_MODEL = "mlx-community/Mistral-7B-Instruct-v0.3-4bit"
+
+
+def _mlx_decision(content: str):
+    from src.agent.maestro import AgentDecision, _call_llm
+
+    return _call_llm(_fake_llm_client(content), _MLX_MODEL, [{"role": "user", "content": "x"}],
+                     AgentDecision, provider="mlx")
+
+
+class TestMlxKeyValueDecisions:
+    def test_tool_lines_become_a_tool_call(self):
+        result = _mlx_decision(
+            "tool=chercher_dans_kb\n"
+            "argument=Mon imprimante affiche erreur 404.\n"
+            "final_answer=null\n\n"
+            "Pour résoudre ce problème, il est recommandé de vérifier les paramètres de votre imprimante."
+        )
+        assert result.tool == "chercher_dans_kb"
+        assert result.argument == "Mon imprimante affiche erreur 404."
+        assert result.final_answer is None
+
+    def test_final_answer_line_after_prose_is_the_answer(self):
+        result = _mlx_decision(
+            "Bonjour,\n\nPour connaître le nombre de jours de congés restants, connectez-vous au portail.\n\n"
+            "tool=null\n"
+            "final_answer=Vous devez vous connecter au portail personnel de Michelin."
+        )
+        assert result.tool is None
+        assert result.final_answer == "Vous devez vous connecter au portail personnel de Michelin."
+
+    def test_echoed_rules_are_dropped_in_favour_of_the_final_answer(self):
+        result = _mlx_decision(
+            "1. Lisez le ticket de l'utilisateur.\n"
+            "5. Si vous avez assez d'information, retournez tool=null et final_answer=<ma_réponse_en_francais>.\n\n"
+            "final_answer: Pour vérifier le statut de votre VPN Cisco, vérifiez votre connexion Internet."
+        )
+        assert result.tool is None
+        assert result.final_answer == "Pour vérifier le statut de votre VPN Cisco, vérifiez votre connexion Internet."
+
+    def test_quoted_values_and_colon_separator(self):
+        result = _mlx_decision('tool: "verifier_statut_serveur"\nargument: \'VPN\'')
+        assert result.tool == "verifier_statut_serveur"
+        assert result.argument == "VPN"
+
+    def test_multiline_final_answer_keeps_its_steps(self):
+        result = _mlx_decision("tool=null\nfinal_answer=Essayez ceci :\n1. Redémarrez Outlook.\n2. Vérifiez le réseau.")
+        assert result.final_answer == "Essayez ceci :\n1. Redémarrez Outlook.\n2. Vérifiez le réseau."
+
+    def test_key_mentioned_mid_sentence_is_still_prose(self):
+        result = _mlx_decision("Le modèle répond tool=null quand il a fini ; redémarrez le poste.")
+        assert result.tool is None
+        assert result.final_answer == "Le modèle répond tool=null quand il a fini ; redémarrez le poste."
+
+    def test_non_mlx_provider_does_not_parse_key_value_lines(self):
+        from src.agent.maestro import AgentDecision, _call_llm
+
+        with pytest.raises(Exception):
+            _call_llm(_fake_llm_client("tool=chercher_dans_kb\nargument=VPN"), "gpt-4o",
+                      [{"role": "user", "content": "x"}], AgentDecision, provider="copilot")

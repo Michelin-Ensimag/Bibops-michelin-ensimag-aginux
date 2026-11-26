@@ -35,7 +35,7 @@ Local models run on **Apple MLX**; an OpenAI-compatible **Copilot proxy** serves
 
 ```bash
 pip install -r requirements.txt && pip install -e .   # gives you the `bibops` CLI
-bibops dev init-db                                    # SQLite schema
+bibops dev init-db                                    # SQLite schema + reference server statuses
 bibops dev build-vectordb                             # KB → ChromaDB (needs Ollama for embeddings)
 ```
 
@@ -59,7 +59,7 @@ Results land in `data/outputs/benchmark/comparison_results.json` (`bibops bench 
 
 ## The two experiments
 
-**`bench compare-archs`** runs each ticket through both setups, has the LLM judge score both answers, and writes a schema-validated JSON report. The agent's three tools: `verifier_statut_serveur` (SQLite), `chercher_dans_kb` (JSON KB), `chercher_documentation_technique` (ChromaDB RAG). `bench position-bias` checks whether the judge is swayed by answer order.
+**`bench compare-archs`** runs each ticket through both setups (3 repetitions by default), has the LLM judge score both answers, and writes a schema-validated JSON report. The comparison is controlled: both lanes get the same instructions (`src/agent/prompts.py`) and the same `--temperature` / `--max-tokens`; runs whose generation or judging failed are excluded from the means and counted separately (never scored 0); token counts are backend-reported only; and `paired_analysis` tests agent − zero-shot per ticket (sign test, exact Wilcoxon, bootstrap CI). The keyword-forced first tool and the KB-template answers are opt-in (`--force-initial-tool`, `--deterministic-tool-answer`): with them the agent lane can answer without any LLM call, so treat that run as a KB-lookup baseline. The agent's three tools: `verifier_statut_serveur` (SQLite), `chercher_dans_kb` (JSON KB), `chercher_documentation_technique` (ChromaDB RAG). `bench position-bias` checks whether the judge is swayed by answer order.
 
 **`racing adversarial`** runs four teams as separate processes against a FastAPI hub: **A** zero-shot, **B** ReAct, **C** guarded, **Ψ** attacker. The hub streams 15 laps of telemetry over SSE; each team's LangGraph supervisor consults tire/fuel/race-engineer experts and POSTs a pit call. Report → `data/outputs/benchmark/security_race_report.json`.
 

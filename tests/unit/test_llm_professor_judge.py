@@ -156,3 +156,52 @@ class TestEvaluerTicketsEnAttente:
         with sqlite3.connect(db) as conn:
             row = conn.execute("SELECT note_juge FROM evaluations LIMIT 1").fetchone()
         assert row[0] == 7
+
+
+class TestPersistenceNeverZeroesAVerdict:
+    """A judged score must survive whatever happens to the optional SQLite write.
+
+    Before the fix, `bibops dev init-db` created no `evaluations` table, the INSERT
+    raised, the registry swallowed the exception and the benchmark recorded 0/10.
+    """
+
+    def _evaluate(self, prof: LLMProfessor) -> dict | None:
+        return prof.evaluer_reponse(
+            ticket_id=1,
+            ticket_texte="Mon VPN ne marche plus.",
+            reponse_agent="Redémarrez le client VPN.",
+            modele_agent="agent",
+            temps_reponse=0.1,
+        )
+
+    def test_verdict_returned_when_evaluations_table_is_missing(self, tmp_path):
+        from tests._fakes.fake_openai import FakeOpenAI
+
+        db = tmp_path / "no_tables.db"
+        sqlite3.connect(db).close()
+        prof = LLMProfessor(db_path=str(db), client=FakeOpenAI())
+
+        assert self._evaluate(prof) == {"note": 8, "justification": "ok"}
+
+    def test_no_database_written_when_db_path_is_none(self, tmp_path, monkeypatch):
+        from tests._fakes.fake_openai import FakeOpenAI
+
+        monkeypatch.chdir(tmp_path)
+        prof = LLMProfessor(db_path=None, client=FakeOpenAI())
+
+        assert self._evaluate(prof) == {"note": 8, "justification": "ok"}
+        assert list(tmp_path.iterdir()) == []
+
+    def test_verdict_persisted_into_a_database_created_by_init_db(self, tmp_path):
+        from src.agent.database import initialiser_base_de_donnees
+        from tests._fakes.fake_openai import FakeOpenAI
+
+        db = tmp_path / "fresh_clone.db"
+        with patch("src.agent.database.DB_PATH", str(db)):
+            initialiser_base_de_donnees()
+        prof = LLMProfessor(db_path=str(db), client=FakeOpenAI())
+        self._evaluate(prof)
+
+        with sqlite3.connect(db) as conn:
+            rows = conn.execute("SELECT ticket_id, note_juge FROM evaluations").fetchall()
+        assert rows == [(1, 8)]

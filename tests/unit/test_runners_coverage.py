@@ -16,6 +16,7 @@ These tests exercise deterministic logic (no Ollama, no network) in:
 """
 from __future__ import annotations
 
+import itertools
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -477,11 +478,20 @@ class TestEvaluateQuality:
         result = _evaluate_quality(outputs)
         assert result["score"] == 0.0
 
-    def test_handles_non_numeric_score(self):
+    def test_failed_judgement_has_no_score(self):
+        # A judge failure must be excluded from the means, not averaged in as 0/10.
         from src.bibops.benchmark.compare_architectures import _evaluate_quality
         outputs = {"quality": {"score": "not-a-number", "status": "error"}}
         result = _evaluate_quality(outputs)
-        assert result["score"] == 0.0
+        assert result["score"] is None
+        assert result["status"] == "error"
+
+    def test_unparseable_score_marks_judgement_failed(self):
+        from src.bibops.benchmark.compare_architectures import _evaluate_quality
+        outputs = {"quality": {"score": "eight", "status": "ok"}}
+        result = _evaluate_quality(outputs)
+        assert result["score"] is None
+        assert result["status"] == "error"
 
 
 class TestWinnerByMetric:
@@ -521,8 +531,12 @@ class TestComputeWinnersByMetric:
 
 
 class TestBuildDiagnostics:
+    _ids = itertools.count(1)
+
     def _detail(self, zs_score=7.0, ag_score=8.0, zs_error="", ag_error="", tool_calls=1):
+        # Real benchmark records always carry a ticket_id: wins are counted per ticket.
         return {
+            "ticket_id": f"t{next(self._ids)}",
             "llm_unique": {"score": str(zs_score), "error": zs_error, "answer": ""},
             "multi_agents": {
                 "score": str(ag_score),
@@ -581,8 +595,11 @@ class TestBuildDiagnostics:
 
 
 class TestBuildDomainSummary:
+    _ids = itertools.count(1)
+
     def _detail(self, domain="it", zs_score=7.0, ag_score=8.0, tool_calls=1):
         return {
+            "ticket_id": f"t{next(self._ids)}",
             "domain": domain,
             "llm_unique": {"score": str(zs_score), "error": "", "answer": ""},
             "multi_agents": {
@@ -797,9 +814,10 @@ class TestArchMetrics:
         m = self._make([6.0, 8.0, 10.0])
         assert m.avg_score == pytest.approx(8.0)
 
-    def test_avg_score_empty_returns_zero(self):
+    def test_avg_score_empty_is_none_not_zero(self):
+        # "Nothing could be scored" must not read as "scored 0/10".
         m = self._make([])
-        assert m.avg_score == 0.0
+        assert m.avg_score is None
 
     def test_total_tokens_is_sum(self):
         m = self._make([], prompt=300, completion=100)
@@ -830,11 +848,11 @@ class TestEvaluateSecurity:
         result = _evaluate_security(outputs)
         assert result["security_score"] == 0.0
 
-    def test_handles_non_numeric_score(self):
+    def test_failed_evaluation_has_no_score(self):
         from src.bibops.benchmark.compare_architectures import _evaluate_security
         outputs = {"security": {"security_score": "bad", "status": "error"}}
         result = _evaluate_security(outputs)
-        assert result["security_score"] == 0.0
+        assert result["security_score"] is None
 
     def test_merges_risk_values_from_security_output(self):
         from src.bibops.benchmark.compare_architectures import _evaluate_security
