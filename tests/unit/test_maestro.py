@@ -19,7 +19,7 @@ def make_fake_llm(decisions: list[AgentDecision]):
     """
     it = iter(decisions)
 
-    def _mock(*args, **kwargs):
+    def _mock(client, model, messages, response_model):
         return next(it)
 
     return _mock
